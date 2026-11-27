@@ -1,0 +1,126 @@
+name: 'LebitSH Setup Docker Builder'
+description: 'Drop-in replacement for docker/setup-buildx-action and useblacksmith/setup-docker-builder with NVMe CoW Sticky Disk BuildKit layer caching'
+inputs:
+  cache-key:
+    description: 'Unique cache scope key (recommended: Dockerfile path, e.g. apps/web/Dockerfile)'
+    required: false
+    default: 'Dockerfile'
+  version:
+    description: 'Buildx version'
+    required: false
+    default: ''
+  buildkit-version:
+    description: 'BuildKit version (kept for Blacksmith compatibility)'
+    required: false
+    default: ''
+  driver:
+    description: 'Sets the builder driver to be used'
+    required: false
+    default: 'docker-container'
+  driver-opts:
+    description: 'List of additional driver-specific options'
+    required: false
+    default: ''
+  buildkitd-flags:
+    description: 'BuildKit daemon flags'
+    required: false
+    default: ''
+  install:
+    description: 'Sets up docker build command as an alias to docker buildx build'
+    required: false
+    default: 'false'
+  use:
+    description: 'Switch to this builder instance'
+    required: false
+    default: 'true'
+  platforms:
+    description: 'Fixed platforms for current node'
+    required: false
+    default: ''
+  config:
+    description: 'BuildKit daemon config file'
+    required: false
+    default: ''
+  config-inline:
+    description: 'Inline BuildKit daemon config'
+    required: false
+    default: ''
+outputs:
+  name:
+    description: 'Configured buildx builder name'
+    value: ${{ steps.buildx.outputs.name }}
+  driver:
+    description: 'Builder driver'
+    value: ${{ steps.buildx.outputs.driver }}
+  endpoint:
+    description: 'Builder endpoint'
+    value: ${{ steps.buildx.outputs.endpoint }}
+  status:
+    description: 'Builder status'
+    value: ${{ steps.buildx.outputs.status }}
+  flags:
+    description: 'Builder flags'
+    value: ${{ steps.buildx.outputs.flags }}
+  platforms:
+    description: 'Available platforms'
+    value: ${{ steps.buildx.outputs.platforms }}
+runs:
+  using: 'composite'
+  steps:
+    - id: mount-cache
+      name: Mount LebitSH NVMe Docker Cache Sticky Disk
+      shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+      run: |
+        set -euo pipefail
+        STORAGE_URL="${LEBIT_STORAGE_URL:-http://172.28.0.1:8082}"
+        JOB_TOKEN="${LEBIT_JOB_TOKEN:-${LEBIT_STICKYDISK_TOKEN:-}}"
+        if [[ -z "${JOB_TOKEN}" ]]; then
+          echo "::notice::LEBIT_JOB_TOKEN not set; continuing with standard Docker Buildx without LebitSH Sticky Disk cache."
+          exit 0
+        fi
+        echo "::group::Mounting LebitSH CoW Sticky Disk for Docker Builder (${CACHE_KEY})"
+        PAYLOAD=$(jq -nc \
+          --arg job_id "${LEBIT_JOB_ID:-local}" \
+          --arg repo "${GITHUB_REPOSITORY:-}" \
+          --arg key "${CACHE_KEY:-Dockerfile}" \
+          --arg branch "${GITHUB_REF_NAME:-main}" \
+          --arg event "${GITHUB_EVENT_NAME:-push}" \
+          '{job_id:$job_id,repo_full_name:$repo,disk_key:$key,disk_type:"docker",branch:$branch,event:$event}')
+        if RESP=$(curl -fsS --max-time 15 -X POST "${STORAGE_URL%/}/v1/stickydisk/mount" \
+          -H "Authorization: Bearer ${JOB_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "${PAYLOAD}"); then
+          LEASE_ID=$(echo "${RESP}" | jq -r '.lease_id // empty')
+          CONTAINER_PATH=$(echo "${RESP}" | jq -r '.container_mount_path // empty')
+          HOST_PATH=$(echo "${RESP}" | jq -r '.mount_path // empty')
+          MOUNT_PATH="${HOST_PATH}"
+          if [[ -n "${CONTAINER_PATH}" && -d "$(dirname "${CONTAINER_PATH}")" ]]; then
+            MOUNT_PATH="${CONTAINER_PATH}"
+          fi
+          if [[ -n "${LEASE_ID}" && -n "${MOUNT_PATH}" ]]; then
+            CACHE_DIR="${MOUNT_PATH}/buildkit-cache"
+            mkdir -p "${CACHE_DIR}"
+            echo "LEBIT_DOCKER_LEASE_ID=${LEASE_ID}" >> "${GITHUB_ENV}"
+            echo "LEBIT_DOCKER_MOUNT_PATH=${MOUNT_PATH}" >> "${GITHUB_ENV}"
+            echo "LEBIT_DOCKER_CACHE_DIR=${CACHE_DIR}" >> "${GITHUB_ENV}"
+            echo "Mounted Docker cache sticky disk lease=${LEASE_ID} at ${CACHE_DIR}"
+          fi
+        else
+          echo "::warning::Unable to mount LebitSH Docker cache sticky disk from ${STORAGE_URL}; falling back to uncached Buildx."
+        fi
+        echo "::endgroup::"
+    - id: buildx
+      name: Setup Docker Buildx
+      uses: docker/setup-buildx-action@v3
+      with:
+        version: ${{ inputs.version }}
+        driver: ${{ inputs.driver }}
+        driver-opts: ${{ inputs.driver-opts }}
+        buildkitd-flags: ${{ inputs.buildkitd-flags }}
+        install: ${{ inputs.install }}
+        use: ${{ inputs.use }}
+        platforms: ${{ inputs.platforms }}
+        config: ${{ inputs.config }}
+        config-inline: ${{ inputs.config-inline }}
