@@ -68,12 +68,56 @@ runs:
   using: 'composite'
   steps:
     - id: mount-cache
-      name: Mount LebitSH NVMe Docker Cache Sticky Disk
+      name: Mount LebitSH NVMe Docker Cache Sticky Disk & Configure BuildKit
       shell: bash
       env:
         CACHE_KEY: ${{ inputs.cache-key }}
+        USER_CONFIG_FILE: ${{ inputs.config }}
+        USER_CONFIG_INLINE: ${{ inputs.config-inline }}
       run: |
         set -euo pipefail
+
+        # 1. Build effective BuildKit inline config (skipped if user supplied a config file path)
+        NL=$'\n'
+        CONFIG_INLINE="${USER_CONFIG_INLINE}"
+        if [[ -z "${USER_CONFIG_FILE}" ]]; then
+          if [[ -n "${LEBIT_DOCKER_MIRROR:-}" ]]; then
+            MIRROR_RAW="${LEBIT_DOCKER_MIRROR%/}"
+            MIRROR_HOST="${MIRROR_RAW}"
+            MIRROR_HTTP=1
+            if [[ "${MIRROR_RAW}" == http://* ]]; then
+              MIRROR_HOST="${MIRROR_RAW#http://}"
+              MIRROR_HTTP=1
+            elif [[ "${MIRROR_RAW}" == https://* ]]; then
+              MIRROR_HOST="${MIRROR_RAW#https://}"
+              MIRROR_HTTP=0
+            fi
+            if [[ -n "${MIRROR_HOST}" ]] && ! grep -qF '[registry."docker.io"]' <<<"${CONFIG_INLINE}"; then
+              CONFIG_INLINE="${CONFIG_INLINE:+${CONFIG_INLINE}${NL}}[registry.\"docker.io\"]${NL}  mirrors = [\"${MIRROR_HOST}\"]"
+              if [[ "${MIRROR_HTTP}" -eq 1 ]] && ! grep -qF "[registry.\"${MIRROR_HOST}\"]" <<<"${CONFIG_INLINE}"; then
+                CONFIG_INLINE="${CONFIG_INLINE}${NL}[registry.\"${MIRROR_HOST}\"]${NL}  http = true${NL}  insecure = true"
+              fi
+            fi
+          fi
+
+          if ! grep -qF '[worker.oci]' <<<"${CONFIG_INLINE}"; then
+            MAX_PAR="${LEBIT_VCPUS:-}"
+            if [[ ! "${MAX_PAR}" =~ ^[1-9][0-9]*$ ]]; then
+              MAX_PAR="$(nproc 2>/dev/null || echo 4)"
+            fi
+            GC_KEEP_MB="${LEBIT_BUILDKIT_GC_KEEP_MB:-10000}"
+            CONFIG_INLINE="${CONFIG_INLINE:+${CONFIG_INLINE}${NL}}[worker.oci]${NL}  max-parallelism = ${MAX_PAR}${NL}  gc = true${NL}  gckeepstorage = ${GC_KEEP_MB}"
+          fi
+        fi
+
+        DELIM="LEBIT_BUILDKIT_CFG_${RANDOM}_${RANDOM}"
+        {
+          echo "config_inline<<${DELIM}"
+          printf '%s\n' "${CONFIG_INLINE}"
+          echo "${DELIM}"
+        } >> "${GITHUB_OUTPUT}"
+
+        # 2. Mount NVMe CoW Sticky Disk for Docker BuildKit layer cache
         STORAGE_URL="${LEBIT_STORAGE_URL:-http://172.28.0.1:8082}"
         JOB_TOKEN="${LEBIT_JOB_TOKEN:-${LEBIT_STICKYDISK_TOKEN:-}}"
         if [[ -z "${JOB_TOKEN}" ]]; then
@@ -88,7 +132,7 @@ runs:
           --arg branch "${GITHUB_REF_NAME:-main}" \
           --arg event "${GITHUB_EVENT_NAME:-push}" \
           '{job_id:$job_id,repo_full_name:$repo,disk_key:$key,disk_type:"docker",branch:$branch,event:$event}')
-        if RESP=$(curl -fsS --max-time 15 -X POST "${STORAGE_URL%/}/v1/stickydisk/mount" \
+        if RESP=$(curl -fsS --max-time 45 -X POST "${STORAGE_URL%/}/v1/stickydisk/mount" \
           -H "Authorization: Bearer ${JOB_TOKEN}" \
           -H "Content-Type: application/json" \
           -d "${PAYLOAD}"); then
@@ -123,4 +167,4 @@ runs:
         use: ${{ inputs.use }}
         platforms: ${{ inputs.platforms }}
         config: ${{ inputs.config }}
-        config-inline: ${{ inputs.config-inline }}
+        config-inline: ${{ steps.mount-cache.outputs.config_inline }}
